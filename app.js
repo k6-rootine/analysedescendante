@@ -1872,18 +1872,33 @@
 
   function buildExportSnapshot(){
     var world = document.getElementById('canvas-world');
-    var worldRect = world.getBoundingClientRect();
+    var probe = world.querySelector('.world-origin');
+    var worldRect = (probe || world).getBoundingClientRect();
     var minX=Infinity, minY=Infinity, maxX=-Infinity, maxY=-Infinity;
 
+    // The image is cropped to what is actually shown: hidden units/functions (display:none,
+    // which report an empty rect at the screen origin) must not stretch the bounds.
     var boxEls = world.querySelectorAll('.unit-diagram, .main-box, .func-node');
     boxEls.forEach(function(el){
+      if(!el.getClientRects().length) return;
       var r = el.getBoundingClientRect();
+      if(r.width === 0 && r.height === 0) return;
       var l = (r.left - worldRect.left) / view.scale;
       var t = (r.top - worldRect.top) / view.scale;
       var w_ = r.width / view.scale, h_ = r.height / view.scale;
       minX = Math.min(minX, l); minY = Math.min(minY, t);
       maxX = Math.max(maxX, l + w_); maxY = Math.max(maxY, t + h_);
     });
+    // Arrows can detour slightly outside the boxes: include them too (cached routes are in
+    // the same world coordinates).
+    if(view.showArrows && routeCache.routes){
+      routeCache.routes.forEach(function(r){
+        r.points.forEach(function(p){
+          minX = Math.min(minX, p[0] - 6); minY = Math.min(minY, p[1] - 6);
+          maxX = Math.max(maxX, p[0] + 6); maxY = Math.max(maxY, p[1] + 6);
+        });
+      });
+    }
     if(!isFinite(minX)){ minX=0; minY=0; maxX=400; maxY=300; }
 
     var w = (maxX - minX) + EXPORT_MARGIN*2;
@@ -1892,6 +1907,7 @@
 
     var worldClone = world.cloneNode(true);
     worldClone.removeAttribute('id');
+    worldClone.querySelectorAll('.resize-handle').forEach(function(el){ el.remove(); }); // edit-mode handles are not part of the diagram
     worldClone.style.transform = 'translate('+shiftX+'px,'+shiftY+'px) scale(1)';
     worldClone.style.width = w + 'px';
     worldClone.style.height = h + 'px';
@@ -1924,6 +1940,11 @@
     return { tempWrap:tempWrap, width:w, height:h };
   }
 
+  // Browsers refuse canvases wider/taller than ~16k px or with too many pixels, which made
+  // big diagrams export blank: keep 2x sharpness when possible, scale down only as needed.
+  function exportScale(w, h){
+    return Math.max(0.25, Math.min(2, 16000 / w, 16000 / h, Math.sqrt(1.2e8 / (w * h))));
+  }
   function captureSnapshot(){
     if(typeof html2canvas !== 'function'){
       alert("L'export nécessite une connexion internet pour charger la librairie de capture.");
@@ -1932,8 +1953,8 @@
     var snap = buildExportSnapshot();
     return new Promise(function(resolve, reject){
       requestAnimationFrame(function(){
-        html2canvas(snap.tempWrap, { backgroundColor:null, scale:2, width:snap.width, height:snap.height })
-          .then(function(c){ document.body.removeChild(snap.tempWrap); resolve(c); })
+        html2canvas(snap.tempWrap, { backgroundColor:null, scale:exportScale(snap.width, snap.height), width:snap.width, height:snap.height })
+          .then(function(c){ document.body.removeChild(snap.tempWrap); c.cssWidth = snap.width; c.cssHeight = snap.height; resolve(c); })
           .catch(function(err){ document.body.removeChild(snap.tempWrap); reject(err); });
       });
     });
@@ -1948,8 +1969,8 @@
     captureSnapshot().then(function(c){
       var jsPDFCtor = window.jspdf && window.jspdf.jsPDF;
       if(!jsPDFCtor){ alert('Export PDF indisponible.'); return; }
-      var pageWpt = (c.width/2) * 72 / 96;
-      var pageHpt = (c.height/2) * 72 / 96;
+      var pageWpt = (c.cssWidth || c.width/2) * 72 / 96;
+      var pageHpt = (c.cssHeight || c.height/2) * 72 / 96;
       var orientation = pageWpt >= pageHpt ? 'landscape' : 'portrait';
       var pdf = new jsPDFCtor({ orientation: orientation, unit:'pt', format:[pageWpt, pageHpt] });
       pdf.addImage(c.toDataURL('image/png'), 'PNG', 0, 0, pageWpt, pageHpt);
