@@ -36,12 +36,14 @@
         <option value="image">Image (PNG)</option>
         <option value="pdf">PDF</option>
       </select>
-      <div class="dropdown view-only" id="view-options-dropdown">
+      <div class="dropdown" id="view-options-dropdown">
         <button class="btn" data-action="toggle-dropdown" data-dropdown-target="view-options">Affichage ▾</button>
         <div class="dropdown-menu" id="dropdown-view-options" hidden>
           <label class="dropdown-checkbox"><input type="checkbox" data-action="toggle-show-arrows" checked/> Afficher les flèches</label>
+          <label class="dropdown-checkbox"><input type="checkbox" data-action="toggle-color-arrows" checked/> Flèches colorées selon l’unité appelante</label>
           <div class="dropdown-divider"></div>
           <div class="dropdown-label">Unités visibles</div>
+          <div class="dropdown-actions"><button class="btn btn-small" data-action="show-all-units">Tout afficher</button><button class="btn btn-small" data-action="hide-all-units">Tout masquer</button></div>
           <div id="view-options-units"></div>
         </div>
       </div>

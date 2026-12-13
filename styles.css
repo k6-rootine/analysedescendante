@@ -117,7 +117,14 @@
   .dropdown-checkbox{ display:flex; align-items:center; gap:8px; font-size:13px; color:var(--ink); cursor:pointer; padding:3px 2px; }
   .dropdown-label{ font-size:11px; font-weight:600; color:var(--ink-faint); text-transform:uppercase; letter-spacing:.03em; margin-top:2px; }
   .dropdown-divider{ height:1px; background:var(--border); margin:2px 0; }
-  #view-options-units{ display:flex; flex-direction:column; gap:2px; max-height:220px; overflow-y:auto; }
+  .dropdown-actions{ display:flex; gap:6px; margin:2px 0 4px; }
+  .btn.btn-small{ padding:3px 8px; font-size:12px; min-height:0; height:auto; }
+  .unit-dot{ display:inline-block; width:10px; height:10px; border-radius:3px; border:1.5px solid; flex:0 0 auto; }
+  .unit-dot.main-dot{ background:var(--line); border-color:var(--line); }
+  .unit-visibility{ font-size:14px; }
+  .unit-visibility.is-hidden{ color:var(--ink-faint); }
+  .unit-card.unit-card-hidden{ opacity:.6; }
+  #view-options-units{ display:flex; flex-direction:column; gap:2px; max-height:min(60vh, 420px); overflow-y:auto; }
 
   .focus-bar{
     position:absolute; left:50%; bottom:calc(16px + env(safe-area-inset-bottom,0px)); transform:translateX(-50%);
@@ -302,6 +309,9 @@
   #canvas-world{ position:absolute; top:0; left:0; transform-origin:0 0; }
   .connector-svg{ position:absolute; top:0; left:0; pointer-events:none; z-index:6; overflow:visible; }
   .connector{ fill:none; stroke:var(--line); stroke-width:var(--arrow-width, 2px); stroke-linecap:round; }
+  .connector{ stroke-linejoin:round; transition:opacity .12s ease; }
+  .connector-svg.has-hl .connector{ opacity:.1; }
+  .connector-svg.has-hl .connector.hl{ opacity:1; stroke-width:calc(var(--arrow-width, 2px) * 1.8); }
 
   .empty-state{ position:absolute; inset:0; display:flex; align-items:center; justify-content:center; z-index:7; pointer-events:none; }
   .empty-state[hidden]{ display:none; }

@@ -39,7 +39,9 @@
   if(view.mode !== 'edit' && view.mode !== 'view') view.mode = 'edit';
   if(typeof view.sidebarWidth !== 'number') view.sidebarWidth = 380;
   if(typeof view.showArrows !== 'boolean') view.showArrows = true;
-  var viewFilterUnits = null; // Set of visible unit ids + '__main__', or null = show all (session only)
+  if(typeof view.colorArrows !== 'boolean') view.colorArrows = true;
+  if(!Array.isArray(view.hiddenUnits)) view.hiddenUnits = []; // unit ids (or '__main__') hidden from the canvas
+  function isContainerShown(id){ return view.hiddenUnits.indexOf(id) === -1; }
   var focusId = null;   // id of the function/main currently isolated in view mode, or null
   var focusSet = null;  // Set of ids visible while focused (the function itself + callers + callees)
   var armedElId = null; // touch only: an element must be tapped once to "arm" it before it can be dragged
@@ -286,7 +288,7 @@
   function resetAll(){
     state = defaultState();
     funcForm = null;
-    viewFilterUnits = null;
+    view.hiddenUnits = []; saveViewDebounced();
     collapsedSidebarSections.clear();
     saveState(); render();
   }
@@ -355,7 +357,7 @@
     sb.innerHTML =
       '<div class="side-section main-card">'+
         '<div class="section-head">'+
-          '<h2><button class="icon-btn plain collapse-toggle" data-action="toggle-sidebar-collapse" data-uid="__main__" title="'+(mainCollapsed?'Développer':'Réduire')+'">'+mainChevron+'</button> Programme principal</h2>'+
+          '<h2><button class="icon-btn plain collapse-toggle" data-action="toggle-sidebar-collapse" data-uid="__main__" title="'+(mainCollapsed?'Développer':'Réduire')+'">'+mainChevron+'</button> Programme principal</h2>'+visibilityButton('__main__')+
         '</div>'+
         mainBodyHtml+
       '</div>'+
@@ -430,6 +432,10 @@
     });
   }
 
+  function visibilityButton(id){
+    var shown = isContainerShown(id);
+    return '<button class="icon-btn plain unit-visibility'+(shown?'':' is-hidden')+'" data-action="toggle-unit-visible" data-uid="'+esc(id)+'" title="'+(shown?'Masquer sur le schéma':'Afficher sur le schéma')+'" aria-pressed="'+(!shown)+'">'+(shown?'👁':'⊘')+'</button>';
+  }
   function renderUnitCard(u){
     var collapsed = collapsedSidebarSections.has(u.id);
     var chevron = collapsed ? '▸' : '▾';
@@ -452,10 +458,11 @@
         );
 
     return (
-      '<div class="unit-card" style="--u-bg:'+u.color.bg+';--u-border:'+u.color.border+'">'+
+      '<div class="unit-card'+(isContainerShown(u.id)?'':' unit-card-hidden')+'" style="--u-bg:'+u.color.bg+';--u-border:'+u.color.border+'">'+
         '<div class="unit-card-head">'+
           '<button class="icon-btn plain collapse-toggle" data-action="toggle-sidebar-collapse" data-uid="'+u.id+'" title="'+(collapsed?'Développer':'Réduire')+'">'+chevron+'</button>'+
           '<input class="unit-name-input" type="text" value="'+esc(u.name)+'" placeholder="Nom de l’unité" data-action="unit-name" data-uid="'+u.id+'"/>'+
+          visibilityButton(u.id)+
           '<button class="icon-btn danger" data-action="delete-unit" data-uid="'+u.id+'" title="Supprimer l’unité">✕</button>'+
         '</div>'+
         bodyHtml+
@@ -543,7 +550,7 @@
 
   function renderCanvas(){
     var world = document.getElementById('canvas-world');
-    var html = '';
+    var html = '<div class="world-origin" style="position:absolute;left:0;top:0;width:0;height:0"></div>';
     var degrees = computeAnchorDegrees();
 
     var mainDegree = Math.max((degrees.out['__main__']||0), (degrees.incoming['__main__']||0));
@@ -645,271 +652,67 @@
   }
 
   // ---- Connector routing ----
-  function pathBlocked(points, obstacles){
-    for(var i=0;i<points.length-1;i++){
-      var a=points[i], b=points[i+1];
-      if(Math.abs(a[0]-b[0]) < 0.5){
-        var x=a[0], y1=Math.min(a[1],b[1]), y2=Math.max(a[1],b[1]);
-        for(var j=0;j<obstacles.length;j++){
-          var o=obstacles[j];
-          if(x>o.left && x<o.left+o.width && y2>o.top && y1<o.top+o.height) return true;
-        }
-      } else {
-        var y=a[1], x1=Math.min(a[0],b[0]), x2=Math.max(a[0],b[0]);
-        for(var k=0;k<obstacles.length;k++){
-          var o2=obstacles[k];
-          if(y>o2.top && y<o2.top+o2.height && x2>o2.left && x1<o2.left+o2.width) return true;
-        }
-      }
-    }
-    return false;
+  // Arrows are routed once in *world* coordinates (independent of pan/zoom) and cached:
+  // panning or zooming only re-projects the cached routes, so they never jump around and
+  // the (fairly expensive) routing runs only when the diagram itself changes.
+  //
+  // Pipeline:
+  //  1. Ports — each box's outgoing arrows leave from its bottom edge and incoming ones
+  //     enter its top edge, spread along the edge and ordered by where the other end is,
+  //     so arrows leaving the same box don't cross right at the box.
+  //  2. Routing — orthogonal A* on a sparse grid built from every box's padded edges (plus
+  //     the channel midlines between them). Cost = length + a penalty per bend + a penalty
+  //     per crossing + a penalty for piling into a segment other arrows already use. Boxes
+  //     (with their input/output labels) are never crossed.
+  //  3. Lane separation ("nudging") — arrows that share a stretch of the same corridor are
+  //     spread into parallel lanes, ordered so that they don't cross where they split, and
+  //     kept inside the free space between boxes.
+  var routeCache = { sig:null, routes:null };
+  var isInteracting = false; // true while a box/unit is dragged or resized: cheap preview routes
+
+  function arrowColorFor(srcId){
+    if(!view.colorArrows) return null;
+    var res = findFunc(srcId);
+    if(!res || res.containerId === '__main__') return null;
+    var u = getUnit(res.containerId);
+    return u && u.color ? u.color.border : null;
   }
 
-  function pointsToPath(points){
-    var d = 'M '+points[0][0]+' '+points[0][1];
-    for(var i=1;i<points.length;i++) d += ' L '+points[i][0]+' '+points[i][1];
-    return d;
-  }
-
-  function pathLength(points){
-    var len = 0;
-    for(var i=0;i<points.length-1;i++){
-      len += Math.abs(points[i][0]-points[i+1][0]) + Math.abs(points[i][1]-points[i+1][1]);
-    }
-    return len;
-  }
-
-  // Performance: for large diagrams, most obstacles are nowhere near a given edge. Narrowing
-  // the obstacle list to a generous region around the edge before the (fairly expensive)
-  // candidate search keeps big diagrams smooth without changing the outcome — validated with
-  // thousands of synthetic cases; the margin is scaled with renderScale like the rest of the
-  // routing geometry so it represents the same real distance regardless of zoom.
-  function relevantObstacles(s, t, sRect, tRect, obstacles, renderScale){
-    var margin = 300 * renderScale;
-    var left = Math.min(s.x, t.x, sRect.left, tRect.left) - margin;
-    var right = Math.max(s.x, t.x, sRect.left+sRect.width, tRect.left+tRect.width) + margin;
-    var top = Math.min(s.y, t.y) - margin;
-    var bottom = Math.max(s.y, t.y) + margin;
-    return obstacles.filter(function(o){
-      return o.left < right && o.left+o.width > left && o.top < bottom && o.top+o.height > top;
-    });
-  }
-
-  // boxObstacles (functions, their labels, units) must never be crossed. pathObstacles
-  // (other arrows already drawn) are avoided when possible, but not at the cost of a much
-  // longer detour — a brief crossing between two arrows reads far better than a convoluted
-  // path, so among everything that keeps clear of boxes we always pick the shortest route,
-  // preferring ones that also dodge other arrows only when that doesn't require the more
-  // complex candidates to win instead.
-  function collisionScore(points, obstacles){
-    var score = 0;
-    for(var i=0;i<points.length-1;i++){
-      var a=points[i], b=points[i+1];
-      if(Math.abs(a[0]-b[0]) < 0.5){
-        var x=a[0], y1=Math.min(a[1],b[1]), y2=Math.max(a[1],b[1]);
-        for(var j=0;j<obstacles.length;j++){
-          var o=obstacles[j];
-          if(x>o.left && x<o.left+o.width){
-            var ov=Math.min(y2,o.top+o.height)-Math.max(y1,o.top);
-            if(ov>0) score+=ov;
-          }
-        }
-      } else {
-        var y=a[1], x1=Math.min(a[0],b[0]), x2=Math.max(a[0],b[0]);
-        for(var k=0;k<obstacles.length;k++){
-          var o2=obstacles[k];
-          if(y>o2.top && y<o2.top+o2.height){
-            var ov2=Math.min(x2,o2.left+o2.width)-Math.max(x1,o2.left);
-            if(ov2>0) score+=ov2;
-          }
-        }
-      }
-    }
-    return score;
-  }
-
-  function routeConnector(s, t, sRect, tRect, boxObstacles, pathObstacles, renderScale){
-    var leg = 30 * renderScale;
-    var clearance = Math.max(14*renderScale, leg*0.7);
-    var candidates = [];
-
-    // How far can we actually drop straight down from the source (or rise straight up into
-    // the target) before entering the next "row" of obstacles — checked across every column,
-    // not just the source/target's own. The swing's horizontal segments travel across
-    // whatever columns lie between source and target, so a dive depth that's only safe in
-    // the source's own column can still land inside another column's obstacle once the
-    // horizontal leg reaches that far — exactly what let arrows cut through a box in a
-    // multi-column diagram. A global check is a strict superset of a column-specific one,
-    // so it's never less safe, only ever more conservative when that's actually required.
-    function diveLimitBelow(y, obstacles){
-      var limit = Infinity;
-      obstacles.forEach(function(o){
-        if(o.top >= y-0.5) limit = Math.min(limit, o.top);
-      });
-      return limit;
-    }
-    function diveLimitAbove(y, obstacles){
-      var limit = -Infinity;
-      obstacles.forEach(function(o){
-        if(o.top+o.height <= y+0.5) limit = Math.max(limit, o.top+o.height);
-      });
-      return limit;
-    }
-    var belowLimit = diveLimitBelow(s.y, boxObstacles);
-    var aboveLimit = diveLimitAbove(t.y, boxObstacles);
-
-    if(t.y >= s.y){
-      var span = t.y - s.y;
-      // Scan the whole span, not just a handful of fixed fractions, so there is a real
-      // chance of landing a corridor that clears every other arrow, not only the boxes.
-      var STEPS = 14;
-      for(var k=1; k<STEPS; k++){
-        candidates.push([ [s.x,s.y],[s.x, s.y+span*(k/STEPS)],[t.x, s.y+span*(k/STEPS)],[t.x,t.y] ]);
-      }
-      candidates.push([ [s.x,s.y],[s.x, s.y+clearance],[t.x, s.y+clearance],[t.x,t.y] ]);
-      candidates.push([ [s.x,s.y],[s.x, t.y-clearance],[t.x, t.y-clearance],[t.x,t.y] ]);
-
-      // A wide, multi-column diagram can have several distinct "rows" of obstacles between
-      // source and target (one per unit/row of functions), each blocking a different span
-      // of X — no single sideways swing necessarily clears all of them at once. But the gap
-      // between two such rows is obstacle-free across the *entire* width, so a simple
-      // two-bend path landing exactly in one needs no sideways swing at all. A fixed-
-      // fraction scan can straddle right over a narrow gap; targeting each obstacle's own
-      // edges (within the span) finds it directly.
-      // Gaps between existing arrows matter here too, not just boxes — otherwise the swing
-      // position is chosen with no better-than-random chance of also dodging a busy
-      // diagram's other arrows, and nearly every edge falls back to the collision-scored
-      // pick instead of a genuinely clear one.
-      var midYSeen = {};
-      boxObstacles.concat(pathObstacles).forEach(function(o){
-        [o.top - clearance, o.top + o.height + clearance].forEach(function(midY){
-          if(midY <= s.y || midY >= t.y) return;
-          var key = Math.round(midY/6);
-          if(midYSeen[key]) return;
-          midYSeen[key] = true;
-          candidates.push([ [s.x,s.y],[s.x,midY],[t.x,midY],[t.x,t.y] ]);
-        });
-      });
-    }
-
-    // Try several detour heights: if the row just below the source (or just above the
-    // target) happens to run straight through some other function (or another arrow),
-    // a taller/shorter detour may clear it instead of forcing a wider sideways swing.
-    // Each is capped by belowLimit/aboveLimit above, so however small the real gap to the
-    // nearest same-column obstacle is, the dive itself never reaches into it.
-    [1, 1.6, 2.2, 2.8, 3.4].forEach(function(legMult){
-      var belowY = Math.min(s.y + leg*legMult, belowLimit - 2);
-      var aboveY = Math.max(t.y - leg*legMult, aboveLimit + 2);
-      if(belowY <= s.y) belowY = s.y + Math.min(2, Math.max(0.5, belowLimit - s.y - 1));
-      if(aboveY >= t.y) aboveY = t.y - Math.min(2, Math.max(0.5, t.y - aboveLimit - 1));
-
-      // The column used to rise from below the source to above the target must clear every
-      // obstacle that sits in that vertical band — not just the source and target boxes, and
-      // not just other boxes at all: existing arrows in the band matter too, since a swing
-      // position chosen blind to them has no better-than-random chance of dodging them.
-      var bandTop = Math.min(belowY, aboveY), bandBottom = Math.max(belowY, aboveY);
-      var relevantBoxes = boxObstacles.filter(function(o){ return o.top < bandBottom && o.top+o.height > bandTop; });
-      var relevantPaths = pathObstacles.filter(function(o){ return o.top < bandBottom && o.top+o.height > bandTop; });
-      var relevant = relevantBoxes.concat(relevantPaths);
-      var minLeft = Math.min(sRect.left, tRect.left);
-      var maxRight = Math.max(sRect.left+sRect.width, tRect.left+tRect.width);
-      relevantBoxes.forEach(function(o){
-        minLeft = Math.min(minLeft, o.left);
-        maxRight = Math.max(maxRight, o.left+o.width);
-      });
-
-      // Try a position just past every relevant obstacle's own edge — this directly targets
-      // the narrow gaps between adjacent obstacles, which a uniform sweep across a wide
-      // range can straddle right over without ever landing in the one gap that matters.
-      // The uniform sweep is kept too, for coverage when the real gap isn't at any single
-      // obstacle's edge (e.g., clear space between two separated clusters). Positions are
-      // deduplicated to a coarse grid first — a dense stack can have many obstacles sharing
-      // nearly the same edge, and testing each one separately is pure wasted work.
-      var outerLeft = minLeft - clearance*8, outerRight = maxRight + clearance*8;
-      var xPositions = [], xSeen = {};
-      function pushX(x){
-        var key = Math.round(x/6);
-        if(xSeen[key]) return;
-        xSeen[key] = true;
-        xPositions.push(x);
-      }
-      pushX(outerLeft); pushX(outerRight);
-      relevant.forEach(function(o){
-        pushX(o.left - clearance);
-        pushX(o.left + o.width + clearance);
-      });
-
-      var SWEEP = 8;
-      for(var sp=0; sp<=SWEEP; sp++){
-        pushX(outerLeft + (outerRight-outerLeft)*(sp/SWEEP));
-      }
-      xPositions.forEach(function(clearX){
-        candidates.push([ [s.x,s.y],[s.x,belowY],[clearX,belowY],[clearX,aboveY],[t.x,aboveY],[t.x,t.y] ]);
-      });
-    });
-
-    var boxClear = candidates.filter(function(c){ return !pathBlocked(c, boxObstacles); });
-    var pool = boxClear.length ? boxClear : candidates;
-
-    // Lengths are compared in renderScale-sized buckets (not exact pixels) so that tiny
-    // sub-pixel differences between zoom levels never flip which candidate "wins" — ties
-    // fall back to candidate-generation order, which is itself zoom-independent, so the
-    // chosen route stays put while zooming instead of jumping between near-tied options.
-    var lenBucket = Math.max(3, 6 * renderScale);
-
-    // Check every box-clear candidate for arrow-clearance too, not just a short length-
-    // biased subset — with the much larger candidate pool generated above, the shortest few
-    // aren't guaranteed to include an arrow-clear option even when one exists further down.
-    var fullyClear = pool.filter(function(c){ return !pathBlocked(c, pathObstacles); });
-    if(fullyClear.length){
-      fullyClear.sort(function(a,b){
-        return Math.round(pathLength(a)/lenBucket) - Math.round(pathLength(b)/lenBucket);
-      });
-      return fullyClear[0];
-    }
-
-    // Nothing avoids every other arrow: pick whichever overlaps the LEAST with them (not
-    // just whichever is shortest). Bounded to a shortlist here — scoring sums overlap across
-    // every obstacle with no early exit, far pricier than the plain clear/blocked check
-    // above, and grows costly once many arrows have already been drawn. The shortlist mixes
-    // the shortest candidates with a spread across the rest of the pool, so a longer but
-    // much clearer option elsewhere isn't automatically excluded.
-    var byLength = pool.slice().sort(function(a,b){
-      return Math.round(pathLength(a)/lenBucket) - Math.round(pathLength(b)/lenBucket);
-    });
-    var shortlist = byLength.slice(0, 24);
-    if(byLength.length > 24){
-      var stride = Math.max(1, Math.floor(byLength.length / 16));
-      for(var si=24; si<byLength.length; si+=stride) shortlist.push(byLength[si]);
-    }
-    var scoreBucket = Math.max(3, 6 * renderScale);
-    var scored = shortlist.map(function(c){ return { c:c, score:collisionScore(c, pathObstacles) }; });
-    scored.sort(function(a,b){
-      var sd = Math.round(a.score/scoreBucket) - Math.round(b.score/scoreBucket);
-      if(sd !== 0) return sd;
-      return Math.round(pathLength(a.c)/lenBucket) - Math.round(pathLength(b.c)/lenBucket);
-    });
-    return scored[0].c;
-  }
-
-  function buildConnectorMarkup(rootEl, refEl, renderScale){
-    renderScale = renderScale || 1;
+  function collectRoutingInput(rootEl, refEl, renderScale){
     var refRect = refEl.getBoundingClientRect();
-    function relRect(el){
-      var r = el.getBoundingClientRect();
-      return { left:r.left-refRect.left, top:r.top-refRect.top, width:r.width, height:r.height };
+    var probe = rootEl.querySelector('.world-origin');
+    var pr = probe ? probe.getBoundingClientRect() : rootEl.getBoundingClientRect();
+    var ox = pr.left - refRect.left, oy = pr.top - refRect.top;
+    // World coordinates come from the layout itself (offset chains, relative to the probe at
+    // the world origin), not from on-screen rects, so they are identical at every zoom level
+    // and the cached routes stay valid while panning/zooming.
+    function absOffset(el){
+      var l = 0, t = 0, cur = el;
+      while(cur){
+        l += cur.offsetLeft; t += cur.offsetTop;
+        var par = cur.offsetParent;
+        if(par){ l += par.clientLeft; t += par.clientTop; }
+        cur = par;
+      }
+      return { l:l, t:t };
     }
-    function bottomPoint(rect, offset){ return { x: rect.left+rect.width/2+offset, y: rect.top+rect.height }; }
-    function topPoint(rect, offset){ return { x: rect.left+rect.width/2+offset, y: rect.top }; }
-
-    var allRects = {}; // anchor + obstacle rects: the box itself only (labels may be crossed)
+    var origin = probe ? absOffset(probe) : absOffset(rootEl);
+    function worldRect(el){
+      var a = absOffset(el), l = a.l - origin.l, t = a.t - origin.t;
+      return { l:l, t:t, r:l + el.offsetWidth, b:t + el.offsetHeight };
+    }
+    var nodes = {};
     rootEl.querySelectorAll('[data-fid]').forEach(function(el){
       if(el.style.display === 'none') return;
       var wrapper = el.closest('.func-node');
       if(wrapper && wrapper.style.display === 'none') return;
-      allRects[el.dataset.fid] = relRect(el);
+      var section = el.closest('.unit-diagram');
+      if(section && section.style.display === 'none') return;
+      if(el.offsetParent === null) return;
+      var box = worldRect(el);
+      var obs = wrapper ? worldRect(wrapper) : box;
+      nodes[el.dataset.fid] = { box:box, obs:{ l:Math.min(obs.l,box.l), t:Math.min(obs.t,box.t), r:Math.max(obs.r,box.r), b:Math.max(obs.b,box.b) } };
     });
-    var obstacleRects = allRects;
 
     var edges = [];
     state.main.calls.forEach(function(fid){ edges.push({ src:'__main__', tgt:fid }); });
@@ -918,69 +721,422 @@
         f.calls.forEach(function(cid){ edges.push({ src:f.id, tgt:cid }); });
       });
     });
-
     if(focusId){
       edges = edges.filter(function(e){ return e.src===focusId || e.tgt===focusId; });
     }
+    edges = edges.filter(function(e){ return nodes[e.src] && nodes[e.tgt]; });
 
-    var prepared = edges.filter(function(e){ return allRects[e.src] && allRects[e.tgt]; })
-      .map(function(e){ return { src:e.src, tgt:e.tgt, sRect:allRects[e.src], tRect:allRects[e.tgt] }; });
-
-    var anchorCount = {}, anchorIndex = {};
-    prepared.forEach(function(p){
-      var kSrc = p.src+'|b', kTgt = p.tgt+'|t';
-      anchorCount[kSrc] = (anchorCount[kSrc]||0) + 1;
-      anchorCount[kTgt] = (anchorCount[kTgt]||0) + 1;
+    var sigParts = [view.arrowWidth];
+    Object.keys(nodes).sort().forEach(function(id){
+      var n = nodes[id];
+      sigParts.push(id, Math.round(n.box.l*2), Math.round(n.box.t*2), Math.round(n.box.r*2), Math.round(n.box.b*2),
+        Math.round(n.obs.l*2), Math.round(n.obs.t*2), Math.round(n.obs.r*2), Math.round(n.obs.b*2));
     });
-    function nextOffset(key){
-      var count = anchorCount[key] || 1;
-      var idx = anchorIndex[key] || 0;
-      anchorIndex[key] = idx + 1;
-      var spacing = Math.max(18, view.arrowWidth * 5) * renderScale;
-      var raw = (idx - (count - 1)/2) * spacing;
-      var cap = 340 * renderScale;
-      return Math.max(-cap, Math.min(cap, raw));
+    edges.forEach(function(e){ sigParts.push(e.src+'>'+e.tgt); });
+    return { nodes:nodes, edges:edges, sig:sigParts.join(','), ox:ox, oy:oy };
+  }
+
+  // Binary min-heap keyed by f-score (parallel typed arrays, grows on demand).
+  function MinHeap(){
+    this.keys = new Float64Array(1024); this.vals = new Int32Array(1024); this.size = 0;
+  }
+  MinHeap.prototype.push = function(k, v){
+    if(this.size === this.keys.length){
+      var nk = new Float64Array(this.size*2); nk.set(this.keys); this.keys = nk;
+      var nv = new Int32Array(this.size*2); nv.set(this.vals); this.vals = nv;
+    }
+    var i = this.size++, keys = this.keys, vals = this.vals;
+    while(i > 0){
+      var p = (i - 1) >> 1;
+      if(keys[p] <= k) break;
+      keys[i] = keys[p]; vals[i] = vals[p]; i = p;
+    }
+    keys[i] = k; vals[i] = v;
+  };
+  MinHeap.prototype.pop = function(){
+    var keys = this.keys, vals = this.vals, top = vals[0];
+    var n = --this.size;
+    if(n > 0){
+      var k = keys[n], v = vals[n], i = 0;
+      while(true){
+        var l = 2*i + 1;
+        if(l >= n) break;
+        var r = l + 1, c = (r < n && keys[r] < keys[l]) ? r : l;
+        if(keys[c] >= k) break;
+        keys[i] = keys[c]; vals[i] = vals[c]; i = c;
+      }
+      keys[i] = k; vals[i] = v;
+    }
+    return top;
+  };
+
+  function simplifyPoints(pts){
+    var out = [];
+    pts.forEach(function(p){
+      var last = out[out.length-1];
+      if(last && Math.abs(last[0]-p[0]) < 0.01 && Math.abs(last[1]-p[1]) < 0.01) return;
+      out.push([p[0], p[1]]);
+    });
+    var i = 1;
+    while(i < out.length - 1){
+      var a = out[i-1], b = out[i], c = out[i+1];
+      if((Math.abs(a[0]-b[0]) < 0.01 && Math.abs(b[0]-c[0]) < 0.01) || (Math.abs(a[1]-b[1]) < 0.01 && Math.abs(b[1]-c[1]) < 0.01)){
+        out.splice(i, 1);
+      } else i++;
+    }
+    return out;
+  }
+
+  function lowerBound(arr, v){ var lo=0, hi=arr.length; while(lo<hi){ var m=(lo+hi)>>1; if(arr[m]<v) lo=m+1; else hi=m; } return lo; }
+  function upperBound(arr, v){ var lo=0, hi=arr.length; while(lo<hi){ var m=(lo+hi)>>1; if(arr[m]<=v) lo=m+1; else hi=m; } return lo; }
+
+  function uniqSorted(values){
+    values.sort(function(a,b){ return a-b; });
+    var out = [];
+    values.forEach(function(v){ if(!out.length || v - out[out.length-1] > 0.01) out.push(v); });
+    return out;
+  }
+
+  function computePorts(nodes, edges, spacing){
+    var outs = {}, ins = {};
+    edges.forEach(function(e, i){
+      (outs[e.src] = outs[e.src] || []).push(i);
+      (ins[e.tgt] = ins[e.tgt] || []).push(i);
+    });
+    function cx(id){ var b = nodes[id].box; return (b.l + b.r) / 2; }
+    function cy(id){ var b = nodes[id].box; return (b.t + b.b) / 2; }
+    var srcX = new Array(edges.length), tgtX = new Array(edges.length);
+    function spread(list, id, otherOf, store){
+      var box = nodes[id].box, k = list.length;
+      list.sort(function(a, b){
+        var oa = otherOf(edges[a]), ob = otherOf(edges[b]);
+        return (cx(oa) - cx(ob)) || (cy(oa) - cy(ob)) || (a - b);
+      });
+      var w = box.r - box.l;
+      var sp = k > 1 ? Math.min(spacing, Math.max(2, (w - 10) / (k - 1))) : 0;
+      var mid = (box.l + box.r) / 2;
+      list.forEach(function(ei, idx){ store[ei] = Math.round((mid + (idx - (k - 1) / 2) * sp) * 2) / 2; });
+    }
+    Object.keys(outs).forEach(function(id){ spread(outs[id], id, function(e){ return e.tgt; }, srcX); });
+    Object.keys(ins).forEach(function(id){ spread(ins[id], id, function(e){ return e.src; }, tgtX); });
+    return { srcX:srcX, tgtX:tgtX };
+  }
+
+  function elbowRoute(s, t, sObs, tObs, M){
+    var y0 = sObs.b + M, y1 = tObs.t - M;
+    if(y1 >= y0){
+      var midY = (y0 + y1) / 2;
+      return [[s.x, s.y], [s.x, midY], [t.x, midY], [t.x, t.y]];
+    }
+    var sideX = Math.max(sObs.r, tObs.r) + M * 2;
+    return [[s.x, s.y], [s.x, y0], [sideX, y0], [sideX, y1], [t.x, y1], [t.x, t.y]];
+  }
+
+  function routeAll(input, quick){
+    var nodes = input.nodes, edges = input.edges;
+    var aw = Math.max(0.5, view.arrowWidth || 2);
+    var M = 12;                                  // clearance kept around every box
+    var LANE = Math.max(7, aw * 3.5);            // distance between parallel arrows
+    var PORT = Math.max(18, view.arrowWidth * 5); // distance between ports on a box edge (see anchorMinWidth)
+    var ports = computePorts(nodes, edges, PORT);
+
+    var routes = edges.map(function(e, i){
+      var sn = nodes[e.src], tn = nodes[e.tgt];
+      return { src:e.src, tgt:e.tgt, s:{ x:ports.srcX[i], y:sn.box.b }, t:{ x:ports.tgtX[i], y:tn.box.t }, sObs:sn.obs, tObs:tn.obs, points:null };
+    });
+    if(quick || !routes.length){
+      routes.forEach(function(r){ r.points = simplifyPoints(elbowRoute(r.s, r.t, r.sObs, r.tObs, M)); });
+      return routes;
     }
 
-    // Segments of already-placed arrows become thin obstacles too, so later arrows steer
-    // around earlier ones instead of running alongside or through them.
-    var pathPad = Math.max(14, view.arrowWidth * 3) * renderScale;
-    function segmentsToRects(points){
-      var rects = [];
-      for(var i=0;i<points.length-1;i++){
-        var a=points[i], b=points[i+1];
-        if(Math.abs(a[0]-b[0]) < 0.5){
-          var y1=Math.min(a[1],b[1]), y2=Math.max(a[1],b[1]);
-          rects.push({ left:a[0]-pathPad, top:y1, width:pathPad*2, height:Math.max(1,y2-y1) });
-        } else {
-          var x1=Math.min(a[0],b[0]), x2=Math.max(a[0],b[0]);
-          rects.push({ left:x1, top:a[1]-pathPad, width:Math.max(1,x2-x1), height:pathPad*2 });
+    // ---- grid ----
+    var obsList = Object.keys(nodes).map(function(id){ return nodes[id].obs; });
+    var minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+    var xsRaw = [], ysRaw = [];
+    obsList.forEach(function(o){
+      xsRaw.push(o.l - M, o.r + M); ysRaw.push(o.t - M, o.b + M);
+      minX = Math.min(minX, o.l); maxX = Math.max(maxX, o.r); minY = Math.min(minY, o.t); maxY = Math.max(maxY, o.b);
+    });
+    routes.forEach(function(r){ xsRaw.push(r.s.x, r.t.x); });
+    xsRaw.push(minX - 4*M, maxX + 4*M); ysRaw.push(minY - 4*M, maxY + 4*M);
+    function withMidlines(arr){
+      var base = uniqSorted(arr), out = base.slice();
+      for(var i=0;i<base.length-1;i++){
+        if(base[i+1] - base[i] > 6*M) out.push((base[i] + base[i+1]) / 2);
+      }
+      return uniqSorted(out);
+    }
+    var xs = withMidlines(xsRaw), ys = withMidlines(ysRaw);
+    var nx = xs.length, ny = ys.length, N = nx * ny;
+    function xi(x){ var i = lowerBound(xs, x - 0.02); return (i < nx && Math.abs(xs[i]-x) <= 0.02) ? i : -1; }
+    function yi(y){ var j = lowerBound(ys, y - 0.02); return (j < ny && Math.abs(ys[j]-y) <= 0.02) ? j : -1; }
+
+    var nodeBlocked = new Uint8Array(N);
+    var hBlocked = new Uint8Array(N); // segment (i,j)->(i+1,j)
+    var vBlocked = new Uint8Array(N); // segment (i,j)->(i,j+1)
+    obsList.forEach(function(o){
+      var L = o.l - M, R = o.r + M, T = o.t - M, B = o.b + M;
+      var i0 = upperBound(xs, L + 0.01), i1 = lowerBound(xs, R - 0.01);      // xs strictly inside (L,R): [i0, i1)
+      var j0 = upperBound(ys, T + 0.01), j1 = lowerBound(ys, B - 0.01);
+      var iL = lowerBound(xs, L - 0.01), iR = lowerBound(xs, R - 0.01);     // segments within [L,R]: i in [iL, iR)
+      var jT = lowerBound(ys, T - 0.01), jB = lowerBound(ys, B - 0.01);
+      var i, j;
+      for(j=j0;j<j1;j++){
+        for(i=i0;i<i1;i++) nodeBlocked[j*nx+i] = 1;
+        for(i=iL;i<iR;i++) hBlocked[j*nx+i] = 1;
+      }
+      for(i=i0;i<i1;i++){
+        for(j=jT;j<jB;j++) vBlocked[j*nx+i] = 1;
+      }
+    });
+
+    var hUse = new Uint16Array(N), vUse = new Uint16Array(N);
+    var nodeH = new Uint16Array(N), nodeV = new Uint16Array(N);
+    var BEND = 60, CROSS = 50, SHARE = 0.08, HEUR = 1.15;
+    var S = N * 4;
+    var g = new Float64Array(S), came = new Int32Array(S), stamp = new Int32Array(S), closed = new Int32Array(S);
+    var DX = [1, -1, 0, 0], DY = [0, 0, 1, -1]; // E, W, S(down), N(up)
+    var OPP = [1, 0, 3, 2];
+
+    function astar(sIdx, tIdx, run){
+      var tx = tIdx % nx, ty = (tIdx / nx) | 0;
+      var heap = new MinHeap();
+      var st0 = sIdx*4 + 2; // we arrive at the start node moving down (out of the source box)
+      g[st0] = 0; came[st0] = -1; stamp[st0] = run;
+      heap.push(0, st0);
+      var guard = 0;
+      while(heap.size){
+        var st = heap.pop();
+        if(closed[st] === run) continue;
+        closed[st] = run;
+        var node = st >> 2, dir = st & 3;
+        if(node === tIdx) return st;
+        if(++guard > 400000) return -1;
+        var ci = node % nx, cj = (node / nx) | 0, gc = g[st];
+        for(var d=0; d<4; d++){
+          if(d === OPP[dir]) continue;
+          var ni = ci + DX[d], nj = cj + DY[d];
+          if(ni < 0 || nj < 0 || ni >= nx || nj >= ny) continue;
+          var nn = nj*nx + ni;
+          if(nodeBlocked[nn] && nn !== tIdx) continue;
+          var len, use;
+          if(d < 2){
+            var seg = cj*nx + Math.min(ci, ni);
+            if(hBlocked[seg]) continue;
+            len = Math.abs(xs[ni] - xs[ci]); use = hUse[seg];
+          } else {
+            var segv = Math.min(cj, nj)*nx + ci;
+            if(vBlocked[segv]) continue;
+            len = Math.abs(ys[nj] - ys[cj]); use = vUse[segv];
+          }
+          var cost = gc + len * (1 + SHARE * use) + (d !== dir ? BEND : 0);
+          if(d < 2 ? nodeV[nn] : nodeH[nn]) cost += CROSS;
+          if(nn === tIdx && d !== 2) cost += BEND;  // entering the target's top edge sideways = one more bend
+          var ns = nn*4 + d;
+          if(stamp[ns] === run && g[ns] <= cost) continue;
+          stamp[ns] = run; g[ns] = cost; came[ns] = st;
+          var h = (Math.abs(xs[ni] - xs[tx]) + Math.abs(ys[nj] - ys[ty])) * HEUR;
+          heap.push(cost + h, ns);
         }
       }
-      return rects;
+      return -1;
     }
 
-    var pathObstacles = [];
-    var paths = '';
-    prepared.forEach(function(p){
-      var sOff = nextOffset(p.src+'|b');
-      var tOff = nextOffset(p.tgt+'|t');
-      var s = bottomPoint(p.sRect, sOff);
-      var t = topPoint(p.tRect, tOff);
-      var boxObstacles = [];
-      Object.keys(obstacleRects).forEach(function(id){
-        if(id===p.src || id===p.tgt) return;
-        boxObstacles.push(obstacleRects[id]);
-      });
-      boxObstacles = relevantObstacles(s, t, p.sRect, p.tRect, boxObstacles, renderScale);
-      var nearPathObstacles = relevantObstacles(s, t, p.sRect, p.tRect, pathObstacles, renderScale);
-      var points = routeConnector(s, t, p.sRect, p.tRect, boxObstacles, nearPathObstacles, renderScale);
-      paths += '<path d="'+pointsToPath(points)+'" class="connector" marker-end="url(#arrow)"></path>';
-      pathObstacles = pathObstacles.concat(segmentsToRects(points));
+    // Route short arrows first: they get the direct corridors, long ones detour around them.
+    var order = routes.map(function(r, i){ return i; });
+    order.sort(function(a, b){
+      var ra = routes[a], rb = routes[b];
+      return (Math.abs(ra.s.x-ra.t.x) + Math.abs(ra.s.y-ra.t.y)) - (Math.abs(rb.s.x-rb.t.x) + Math.abs(rb.s.y-rb.t.y));
+    });
+    var run = 0;
+    order.forEach(function(ri){
+      var r = routes[ri];
+      var si = xi(r.s.x), sj = yi(r.sObs.b + M), ti = xi(r.t.x), tj = yi(r.tObs.t - M);
+      var end = -1;
+      if(si >= 0 && sj >= 0 && ti >= 0 && tj >= 0 && !nodeBlocked[sj*nx+si]){
+        run++;
+        end = astar(sj*nx+si, tj*nx+ti, run);
+      }
+      if(end < 0){
+        r.points = simplifyPoints(elbowRoute(r.s, r.t, r.sObs, r.tObs, M));
+        return;
+      }
+      var chain = [];
+      for(var st=end; st!==-1; st=came[st]) chain.push(st >> 2);
+      chain.reverse();
+      var pts = [[r.s.x, r.s.y]];
+      chain.forEach(function(n){ pts.push([xs[n % nx], ys[(n / nx) | 0]]); });
+      pts.push([r.t.x, r.t.y]);
+      // book-keeping for the next arrows: used segments + which way each node is crossed
+      for(var k=0;k<chain.length-1;k++){
+        var a = chain[k], b = chain[k+1];
+        var ai = a % nx, aj = (a / nx) | 0, bi = b % nx, bj = (b / nx) | 0;
+        if(aj === bj){ hUse[aj*nx + Math.min(ai,bi)]++; nodeH[a]++; nodeH[b]++; }
+        else { vUse[Math.min(aj,bj)*nx + ai]++; nodeV[a]++; nodeV[b]++; }
+      }
+      r.points = simplifyPoints(pts);
     });
 
-    var defs = '<defs><marker id="arrow" viewBox="0 0 10 10" refX="8.7" refY="5" markerWidth="5.5" markerHeight="5.5" orient="auto-start-reverse">'+
-      '<path d="M0,0 L10,5 L0,10 Z" style="fill:var(--line)"></path></marker></defs>';
+    nudgeRoutes(routes, obsList, LANE);
+    return routes;
+  }
+
+  // Spread arrows that share a corridor into separate parallel lanes.
+  function nudgeRoutes(routes, obsList, LANE){
+    function pass(vertical){
+      var A = vertical ? 0 : 1, Bx = vertical ? 1 : 0; // A = coordinate being nudged, Bx = along the segment
+      var segs = [];
+      routes.forEach(function(r, ri){
+        var p = r.points;
+        for(var k=0;k<p.length-1;k++){
+          var isV = Math.abs(p[k][0]-p[k+1][0]) < 0.01;
+          if(isV !== vertical) continue;
+          if(Math.abs(p[k][Bx]-p[k+1][Bx]) < 0.01) continue;
+          var pinned = vertical && (k === 0 || k === p.length - 2); // port stubs stay on their port
+          // turn direction at each end (sign along A of the neighbouring segment, 0 = none)
+          var turnLo, turnHi;
+          var lo = Math.min(p[k][Bx], p[k+1][Bx]), hi = Math.max(p[k][Bx], p[k+1][Bx]);
+          var kLo = p[k][Bx] < p[k+1][Bx] ? k : k+1, kHi = kLo === k ? k+1 : k;
+          function turnAt(idx, other){
+            var nb = (idx === k) ? k-1 : k+2;
+            if(nb < 0 || nb >= p.length) return 0;
+            var d = p[nb][A] - p[idx][A];
+            return Math.abs(d) < 0.01 ? 0 : (d > 0 ? 1 : -1);
+          }
+          turnLo = turnAt(kLo); turnHi = turnAt(kHi);
+          segs.push({ ri:ri, k:k, c:p[k][A], lo:lo, hi:hi, tLo:turnLo, tHi:turnHi, pinned:pinned });
+        }
+      });
+      var groups = {};
+      segs.forEach(function(s){ var key = Math.round(s.c*4); (groups[key] = groups[key] || []).push(s); });
+      Object.keys(groups).forEach(function(key){
+        var list = groups[key].sort(function(a,b){ return a.lo - b.lo; });
+        var cluster = [], cHi = -Infinity;
+        function flush(){
+          if(cluster.length > 1) assignLanes(cluster);
+          cluster = [];
+        }
+        list.forEach(function(s){
+          if(cluster.length && s.lo > cHi + 0.5){ flush(); cHi = -Infinity; }
+          cluster.push(s); cHi = Math.max(cHi, s.hi);
+        });
+        flush();
+      });
+
+      function sgn(v){ return v > 0.01 ? 1 : (v < -0.01 ? -1 : 0); }
+      function cmp(a, b){
+        var votes = 0;
+        // far end (hi): whichever turns first sits on the side it turns towards
+        if(a.tHi !== b.tHi) votes += (a.tHi - b.tHi);
+        else if(a.tHi !== 0) votes += a.tHi * sgn(b.hi - a.hi);
+        // near end (lo)
+        if(a.tLo !== b.tLo) votes += (a.tLo - b.tLo);
+        else if(a.tLo !== 0) votes += a.tLo * sgn(a.lo - b.lo);
+        return votes || (a.ri - b.ri);
+      }
+
+      function assignLanes(cluster){
+        var base = cluster[0].c;
+        var lo = Infinity, hi = -Infinity;
+        cluster.forEach(function(s){ lo = Math.min(lo, s.lo); hi = Math.max(hi, s.hi); });
+        // free space around the corridor: nearest box on each side over the cluster's extent
+        var minB = -Infinity, maxB = Infinity;
+        obsList.forEach(function(o){
+          var oLo = vertical ? o.t : o.l, oHi = vertical ? o.b : o.r;
+          if(oHi <= lo + 0.5 || oLo >= hi - 0.5) return;
+          var aLo = vertical ? o.l : o.t, aHi = vertical ? o.r : o.b;
+          if(aHi <= base + 0.5) minB = Math.max(minB, aHi + 3);
+          else if(aLo >= base - 0.5) maxB = Math.min(maxB, aLo - 3);
+        });
+        var pins = cluster.filter(function(s){ return s.pinned; });
+        var free = cluster.filter(function(s){ return !s.pinned; }).sort(cmp);
+        if(!free.length) return;
+        var n = free.length, sp = LANE, offsets = [];
+        if(pins.length){
+          var cand = [];
+          for(var m=1; cand.length < n; m++){ cand.push(-m); cand.push(m); }
+          offsets = cand.slice(0, n).sort(function(a,b){ return a-b; });
+        } else {
+          for(var q=0;q<n;q++) offsets.push(q - (n-1)/2);
+        }
+        var oMin = offsets[0], oMax = offsets[offsets.length-1];
+        if(isFinite(minB) && isFinite(maxB) && oMax > oMin){
+          sp = Math.max(2, Math.min(sp, (maxB - minB) / (oMax - oMin)));
+        }
+        var shift = 0;
+        if(!pins.length){
+          if(isFinite(minB) && base + oMin*sp + shift < minB) shift = minB - (base + oMin*sp);
+          if(isFinite(maxB) && base + oMax*sp + shift > maxB) shift = maxB - (base + oMax*sp);
+        }
+        free.forEach(function(s, idx){
+          var v = base + offsets[idx]*sp + shift;
+          var p = routes[s.ri].points;
+          p[s.k][A] = v; p[s.k+1][A] = v;
+        });
+      }
+    }
+    pass(true);
+    pass(false);
+    routes.forEach(function(r){ r.points = simplifyPoints(r.points); });
+  }
+
+  function roundedPath(points, radius){
+    if(points.length < 3 || radius <= 0) return pointsToPath(points);
+    var d = 'M '+points[0][0]+' '+points[0][1];
+    for(var i=1;i<points.length-1;i++){
+      var p0 = points[i-1], p1 = points[i], p2 = points[i+1];
+      var l1 = Math.abs(p1[0]-p0[0]) + Math.abs(p1[1]-p0[1]);
+      var l2 = Math.abs(p2[0]-p1[0]) + Math.abs(p2[1]-p1[1]);
+      var r = Math.min(radius, l1/2, l2/2);
+      var ax = p1[0] - Math.sign(p1[0]-p0[0])*r, ay = p1[1] - Math.sign(p1[1]-p0[1])*r;
+      var bx = p1[0] + Math.sign(p2[0]-p1[0])*r, by = p1[1] + Math.sign(p2[1]-p1[1])*r;
+      d += ' L '+ax+' '+ay+' Q '+p1[0]+' '+p1[1]+' '+bx+' '+by;
+    }
+    var last = points[points.length-1];
+    return d + ' L '+last[0]+' '+last[1];
+  }
+  function pointsToPath(points){
+    var d = 'M '+points[0][0]+' '+points[0][1];
+    for(var i=1;i<points.length;i++) d += ' L '+points[i][0]+' '+points[i][1];
+    return d;
+  }
+
+  function buildConnectorMarkup(rootEl, refEl, renderScale){
+    renderScale = renderScale || 1;
+    var input = collectRoutingInput(rootEl, refEl, renderScale);
+    var routes;
+    if(routeCache.sig === input.sig && routeCache.routes){
+      routes = routeCache.routes;
+    } else if(isInteracting){
+      routes = routeAll(input, true);       // live preview while dragging; full routing on drop
+    } else {
+      routes = routeAll(input, false);
+      routeCache = { sig:input.sig, routes:routes };
+    }
+
+    var colors = {}, colorList = [];
+    var paths = '';
+    var radius = 6 * renderScale;
+    routes.forEach(function(r){
+      var color = arrowColorFor(r.src);
+      var markerId = 'arrow';
+      if(color){
+        if(!(color in colors)){ colors[color] = colorList.length; colorList.push(color); }
+        markerId = 'arrow-c' + colors[color];
+      }
+      var pts = r.points.map(function(p){
+        return [Math.round((p[0]*renderScale + input.ox)*10)/10, Math.round((p[1]*renderScale + input.oy)*10)/10];
+      });
+      paths += '<path d="'+roundedPath(pts, radius)+'" class="connector" data-src="'+esc(r.src)+'" data-tgt="'+esc(r.tgt)+'"'+
+        (color ? ' style="stroke:'+color+'"' : '')+' marker-end="url(#'+markerId+')"></path>';
+    });
+
+    function marker(id, fill){
+      return '<marker id="'+id+'" viewBox="0 0 10 10" refX="8.7" refY="5" markerWidth="5.5" markerHeight="5.5" orient="auto-start-reverse">'+
+        '<path d="M0,0 L10,5 L0,10 Z" style="fill:'+fill+'"></path></marker>';
+    }
+    var defs = '<defs>' + marker('arrow', 'var(--line)') +
+      colorList.map(function(c, i){ return marker('arrow-c'+i, c); }).join('') + '</defs>';
     return defs + paths;
   }
 
@@ -993,8 +1149,25 @@
     svg.setAttribute('width', cw);
     svg.setAttribute('height', ch);
     svg.setAttribute('viewBox', '0 0 '+cw+' '+ch);
-    var arrowsOn = view.mode !== 'view' || view.showArrows;
-    svg.innerHTML = arrowsOn ? buildConnectorMarkup(world, wrap, view.scale) : '';
+    svg.innerHTML = view.showArrows ? buildConnectorMarkup(world, wrap, view.scale) : '';
+    applyArrowHighlight();
+  }
+
+  // Hovering a function (or PPrinc) highlights its own arrows and fades the rest.
+  var hoverFid = null;
+  function applyArrowHighlight(){
+    var svg = document.getElementById('connector-svg');
+    if(!svg) return;
+    svg.classList.toggle('has-hl', !!hoverFid);
+    if(!hoverFid) return;
+    svg.querySelectorAll('.connector').forEach(function(p){
+      p.classList.toggle('hl', p.getAttribute('data-src') === hoverFid || p.getAttribute('data-tgt') === hoverFid);
+    });
+  }
+  function setHoverFid(id){
+    if(id === hoverFid) return;
+    hoverFid = id;
+    applyArrowHighlight();
   }
 
   // ---- View: pan & zoom ----
@@ -1099,27 +1272,37 @@
     scheduleLayout();
   }
 
-  // ---- Consultation-mode "Affichage" dropdown: arrow visibility + per-unit filter ----
+  // ---- "Affichage" dropdown (both modes): arrows on/off, coloured arrows, unit visibility ----
   function renderViewOptionsPanel(){
     var box = document.getElementById('view-options-units');
     var arrowsCb = document.querySelector('[data-action="toggle-show-arrows"]');
     if(arrowsCb) arrowsCb.checked = view.showArrows;
+    var colorCb = document.querySelector('[data-action="toggle-color-arrows"]');
+    if(colorCb) colorCb.checked = view.colorArrows;
     if(!box) return;
     var items = [{ id:'__main__', name: state.main.name || 'Programme principal' }]
-      .concat(state.units.map(function(u){ return { id:u.id, name: u.name || 'Unité sans nom' }; }));
+      .concat(state.units.map(function(u){ return { id:u.id, name: u.name || 'Unité sans nom', color:u.color }; }));
     box.innerHTML = items.map(function(it){
-      var checked = (!viewFilterUnits || viewFilterUnits.has(it.id)) ? ' checked' : '';
-      return '<label class="dropdown-checkbox"><input type="checkbox" data-action="toggle-unit-filter" data-uid="'+it.id+'"'+checked+'/> '+esc(it.name)+'</label>';
+      var checked = isContainerShown(it.id) ? ' checked' : '';
+      var dot = it.color ? '<span class="unit-dot" style="background:'+it.color.bg+';border-color:'+it.color.border+'"></span>' : '<span class="unit-dot main-dot"></span>';
+      return '<label class="dropdown-checkbox"><input type="checkbox" data-action="toggle-unit-filter" data-uid="'+esc(it.id)+'"'+checked+'/> '+dot+esc(it.name)+'</label>';
     }).join('');
   }
-  function toggleUnitFilter(id){
-    var allIds = ['__main__'].concat(state.units.map(function(u){ return u.id; }));
-    if(viewFilterUnits === null) viewFilterUnits = new Set(allIds);
-    if(viewFilterUnits.has(id)) viewFilterUnits.delete(id); else viewFilterUnits.add(id);
-    if(viewFilterUnits.size === allIds.length) viewFilterUnits = null; // back to "show all"
+  function afterVisibilityChange(){
+    saveViewDebounced();
     applyFocusVisibility();
-    drawConnectors();
+    renderSidebar();
+    renderViewOptionsPanel();
     scheduleLayout();
+  }
+  function toggleUnitFilter(id){
+    var i = view.hiddenUnits.indexOf(id);
+    if(i === -1) view.hiddenUnits.push(id); else view.hiddenUnits.splice(i, 1);
+    afterVisibilityChange();
+  }
+  function setAllUnitsShown(shown){
+    view.hiddenUnits = shown ? [] : state.units.map(function(u){ return u.id; });
+    afterVisibilityChange();
   }
 
   // Shows/hides DOM nodes to match focusSet — layoutUnitBox and buildConnectorMarkup both
@@ -1127,7 +1310,7 @@
   function applyFocusVisibility(){
     var world = document.getElementById('canvas-world');
     if(!world) return;
-    var mainAllowed = !viewFilterUnits || viewFilterUnits.has('__main__');
+    var mainAllowed = isContainerShown('__main__');
     var mainBox = world.querySelector('.main-box');
     if(mainBox) mainBox.style.display = ((!focusSet || focusSet.has('__main__')) && mainAllowed) ? '' : 'none';
 
@@ -1136,13 +1319,13 @@
       var inFocus = !focusSet || focusSet.has(id);
       var res = findFunc(id);
       var manuallyHidden = !!(res && res.func.hidden);
-      var allowedByFilter = !viewFilterUnits || (res && viewFilterUnits.has(res.containerId));
+      var allowedByFilter = !!res && isContainerShown(res.containerId);
       node.style.display = (inFocus && !manuallyHidden && allowedByFilter) ? '' : 'none';
     });
 
     world.querySelectorAll('.unit-diagram').forEach(function(sec){
       var uid = sec.dataset.uid;
-      var allowedByFilter = !viewFilterUnits || viewFilterUnits.has(uid);
+      var allowedByFilter = isContainerShown(uid);
       if(!allowedByFilter){ sec.style.display = 'none'; return; }
       var nodes = sec.querySelectorAll('.func-node');
       if(nodes.length === 0){ sec.style.display = ''; return; }
@@ -1226,7 +1409,7 @@
       function onPointerMove(ev){
         var dx = (ev.clientX - startX) / view.scale;
         var dy = (ev.clientY - startY) / view.scale;
-        if(!moved && (Math.abs(dx) > 3 || Math.abs(dy) > 3)) moved = true;
+        if(!moved && (Math.abs(dx) > 3 || Math.abs(dy) > 3)){ moved = true; isInteracting = true; }
         if(!moved) return;
         var nx = startLeft + dx, ny = startTop + dy;
 
@@ -1250,6 +1433,7 @@
         movedEl.classList.remove('dragging');
         document.removeEventListener('pointermove', onPointerMove);
         document.removeEventListener('pointerup', onPointerUp);
+        isInteracting = false;
         if(moved){ onEnd(); layoutAndDraw(); }
       }
       document.addEventListener('pointermove', onPointerMove);
@@ -1272,6 +1456,7 @@
       var headerH = sectionEl.offsetHeight - startBodyH;
       var lastW = startW, lastBodyH = startBodyH;
       try{ handleEl.setPointerCapture(e.pointerId); }catch(err){}
+      isInteracting = true;
 
       function onPointerMove(ev){
         var dx = (ev.clientX - startX) / view.scale;
@@ -1296,6 +1481,7 @@
         try{ handleEl.releasePointerCapture(e.pointerId); }catch(err){}
         document.removeEventListener('pointermove', onPointerMove);
         document.removeEventListener('pointerup', onPointerUp);
+        isInteracting = false;
         saveState();
         layoutAndDraw();
       }
@@ -1641,7 +1827,7 @@
       if(!migrated){ alert('Ce fichier ne correspond pas au format attendu.'); return; }
       if(!confirm('Remplacer l’analyse actuelle par le contenu de ce fichier ?')) return;
       state = migrated;
-      viewFilterUnits = null;
+      view.hiddenUnits = [];
       collapsedSidebarSections.clear();
       if(typeof parsed.arrowWidth === 'number') view.arrowWidth = clampNum(parsed.arrowWidth, 0, 10);
       if(typeof parsed.textScale === 'number') view.textScale = clampNum(parsed.textScale, 0, 20);
@@ -1788,6 +1974,9 @@
         return;
       }
       case 'exit-focus': exitFocus(); return;
+      case 'toggle-unit-visible': toggleUnitFilter(t.dataset.uid); return;
+      case 'show-all-units': setAllUnitsShown(true); return;
+      case 'hide-all-units': setAllUnitsShown(false); return;
       case 'reset-all':
         if(confirm('Tout effacer ? Cette action est irréversible.')) resetAll();
         return;
@@ -1850,7 +2039,8 @@
       return;
     }
     if(t.dataset.action === 'toggle-show-arrows'){ view.showArrows = t.checked; saveViewDebounced(); drawConnectors(); return; }
-    if(t.dataset.action === 'toggle-unit-filter'){ toggleUnitFilter(t.dataset.uid); renderViewOptionsPanel(); return; }
+    if(t.dataset.action === 'toggle-unit-filter'){ toggleUnitFilter(t.dataset.uid); return; }
+    if(t.dataset.action === 'toggle-color-arrows'){ view.colorArrows = t.checked; saveViewDebounced(); routeCache.sig = null; drawConnectors(); return; }
     if(t.dataset.action === 'main-call'){
       var id = t.dataset.fid;
       if(t.checked){ if(state.main.calls.indexOf(id)===-1) state.main.calls.push(id); }
@@ -1870,6 +2060,18 @@
       document.querySelectorAll('.dropdown-menu').forEach(function(m){ m.hidden = true; });
     }
   });
+
+  // Arrow highlight on hover (mouse/pen only — touch has no hover)
+  (function(){
+    var wrapEl = document.getElementById('canvas-wrap');
+    if(!wrapEl || IS_TOUCH_PRIMARY) return;
+    wrapEl.addEventListener('pointerover', function(e){
+      if(isInteracting) return;
+      var el = e.target.closest && e.target.closest('[data-fid]');
+      setHoverFid(el ? el.dataset.fid : null);
+    });
+    wrapEl.addEventListener('pointerleave', function(){ setHoverFid(null); });
+  })();
 
   var importInput = document.getElementById('import-file-input');
   if(importInput){
