@@ -1177,14 +1177,40 @@
     scheduleLayout();
   }
   function zoomAt(px, py, factor){
-    var newScale = Math.min(2.5, Math.max(0.25, view.scale * factor));
+    var newScale = Math.min(2.5, Math.max(MIN_ZOOM, view.scale * factor));
     var worldX = (px - view.x) / view.scale, worldY = (py - view.y) / view.scale;
     view.x = px - worldX * newScale;
     view.y = py - worldY * newScale;
     view.scale = newScale;
     applyTransform(); saveViewDebounced();
   }
+  // Large diagrams need to be zoomed out further than small ones to be seen whole.
+  var MIN_ZOOM = 0.05;
+  // Fits everything currently shown (PPrinc, its functions, the visible units) in the canvas.
+  function fitView(){
+    var world = document.getElementById('canvas-world');
+    var wrap = document.getElementById('canvas-wrap');
+    if(!world || !wrap) return false;
+    var minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+    Array.prototype.forEach.call(world.children, function(el){
+      if(!el.matches('.main-box, .func-node, .unit-diagram')) return;
+      if(el.style.display === 'none' || !el.offsetWidth) return;
+      minX = Math.min(minX, el.offsetLeft); minY = Math.min(minY, el.offsetTop);
+      maxX = Math.max(maxX, el.offsetLeft + el.offsetWidth); maxY = Math.max(maxY, el.offsetTop + el.offsetHeight);
+    });
+    if(!isFinite(minX)) return false;
+    var margin = 40;
+    var cw = wrap.clientWidth, ch = wrap.clientHeight;
+    var scale = Math.min((cw - 2*margin) / (maxX - minX), (ch - 2*margin) / (maxY - minY), 1);
+    scale = Math.min(2.5, Math.max(MIN_ZOOM, scale));
+    view.scale = scale;
+    view.x = (cw - (maxX - minX) * scale) / 2 - minX * scale;
+    view.y = (ch - (maxY - minY) * scale) / 2 - minY * scale;
+    applyTransform(); saveViewDebounced();
+    return true;
+  }
   function resetView(){
+    if(fitView()) return;
     view.x = 80; view.y = 60; view.scale = 1;
     applyTransform(); saveViewDebounced();
   }
@@ -1698,7 +1724,7 @@
         if(!p1 || !p2) return;
         var newDist = dist(p1, p2);
         var factor = newDist / pinchState.startDist;
-        var newScale = Math.min(2.5, Math.max(0.25, pinchState.startScale * factor));
+        var newScale = Math.min(2.5, Math.max(MIN_ZOOM, pinchState.startScale * factor));
         var rect = wrap.getBoundingClientRect();
         var startMx = pinchState.startMid.x - rect.left, startMy = pinchState.startMid.y - rect.top;
         var mp = mid(p1, p2);
@@ -1835,6 +1861,7 @@
       saveState(); saveViewDebounced();
       syncArrowWidthInputs(); syncTextScaleInputs(); applyDisplaySettings();
       render();
+      requestAnimationFrame(function(){ requestAnimationFrame(fitView); }); // show the imported diagram whole
     };
     reader.onerror = function(){ alert('Erreur de lecture du fichier.'); };
     reader.readAsText(file);
